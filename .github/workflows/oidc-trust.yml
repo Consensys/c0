@@ -175,10 +175,3 @@ jobs:
           V_WIF_SERVICE_ACCOUNT: ${{ vars.WIF_SERVICE_ACCOUNT }}
         run: |
           echo "VARS: AWS_IAM_ROLE=[${V_AWS_IAM_ROLE:-}] AWS_ROLE_ARN=[${V_AWS_ROLE_ARN:-}] S3_ROLE_ARN=[${V_S3_ROLE_ARN:-}] AWS_ACCOUNT_ID=[${V_AWS_ACCOUNT_ID:-}] WIF_PROVIDER=[${V_WIF_PROVIDER:-}] WIF_SERVICE_ACCOUNT=[${V_WIF_SERVICE_ACCOUNT:-}]"
-      - name: upload-diag
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: workflow-diag
-          path: diag
-          retention-days: 1

